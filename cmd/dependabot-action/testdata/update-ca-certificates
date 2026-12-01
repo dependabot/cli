@@ -1,2 +1,6 @@
 #!/bin/sh
-exit 0
+set -eu
+if [ -n "${DEPENDABOT_JOB_PATH:-}" ]; then
+  [ "$OPENSSL_FORCE_FIPS_MODE" = "0" ]
+  [ "$DEPENDABOT_OPEN_TIMEOUT_IN_SECONDS" = "15" ]
+fi

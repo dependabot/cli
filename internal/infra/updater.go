@@ -61,6 +61,48 @@ type Updater struct {
 	ExitCode *int
 }
 
+type UpdaterOptions struct {
+	Memory      int64
+	Environment []string
+	SummaryPath string
+}
+
+func updaterEnv(params *RunParams, proxyURL string) []string {
+	if params.UpdaterOptions == nil {
+		return userEnv(proxyURL, params.ApiUrl, params.Job, params.UpdaterEnvironmentVariables)
+	}
+	var base []string
+	for _, entry := range userEnv(proxyURL, params.ApiUrl, params.Job, nil) {
+		if !strings.HasPrefix(entry, "UPDATER_DETERMINISTIC=") {
+			base = append(base, entry)
+		}
+	}
+	return mergeUpdaterEnv(base, updaterAdditionalEnv(params))
+}
+
+func updaterAdditionalEnv(params *RunParams) []string {
+	if params.UpdaterOptions == nil {
+		return params.UpdaterEnvironmentVariables
+	}
+	return mergeUpdaterEnv(params.UpdaterOptions.Environment, params.UpdaterEnvironmentVariables)
+}
+
+func mergeUpdaterEnv(defaults, overrides []string) []string {
+	env := append(append([]string(nil), defaults...), overrides...)
+	result := make([]string, 0, len(env))
+	positions := make(map[string]int)
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if index, ok := positions[name]; ok {
+			result[index] = entry
+		} else {
+			positions[name] = len(result)
+			result = append(result, entry)
+		}
+	}
+	return result
+}
+
 const (
 	certsPath = "/etc/ssl/certs"
 	dbotCert  = "/usr/local/share/ca-certificates/dbot-ca.crt"
@@ -126,6 +168,10 @@ func newUpdater(ctx context.Context, cli *client.Client, net *Networks, params *
 	}
 
 	hostCfg := newUpdaterHostConfig()
+	if options := params.UpdaterOptions; options != nil {
+		hostCfg.Memory = options.Memory
+		containerCfg.Env = updaterEnv(params, prox.url)
+	}
 	var err error
 	for _, v := range params.Volumes {
 		var local, remote string

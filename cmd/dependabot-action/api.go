@@ -79,9 +79,9 @@ func (c *jobClient) credentials(ctx context.Context) ([]model.Credential, error)
 	return creds, nil
 }
 
-func (c *jobClient) reportFailure(ctx context.Context, message string) error {
+func (c *jobClient) reportFailure(ctx context.Context, message, errorType string) error {
 	body, err := json.Marshal(map[string]any{"data": map[string]any{
-		"error-type":    "actions_workflow_updater",
+		"error-type":    errorType,
 		"error-details": map[string]string{"action-error": message},
 	}})
 	if err != nil {
@@ -91,6 +91,22 @@ func (c *jobClient) reportFailure(ctx context.Context, message string) error {
 		return err
 	}
 	_, err = c.request(ctx, http.MethodPatch, "mark_as_processed", c.jobToken, []byte(`{"data":{"base-commit-sha":"unknown"}}`))
+	return err
+}
+
+func (c *jobClient) imagePullMetric(ctx context.Context, packageManager, image string) error {
+	org := "unknown"
+	if parts := strings.Split(image, "/"); len(parts) >= 3 && parts[0] == "ghcr.io" {
+		org = parts[1]
+	}
+	body, err := json.Marshal(map[string]any{"data": []any{map[string]any{
+		"metric": "dependabot.action.ghcr_image_pull", "type": "increment", "value": 1,
+		"tags": map[string]string{"package_manager": packageManager, "org": org},
+	}}})
+	if err != nil {
+		return err
+	}
+	_, err = c.request(ctx, http.MethodPost, "record_metrics", c.jobToken, body)
 	return err
 }
 

@@ -40,4 +40,5 @@ inputs:
     required: false
 runs:
   using: docker
+  post-entrypoint: /dependabot-action-cleanup
   image: docker://ghcr.io/dependabot/cli-action:v1
