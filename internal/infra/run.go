@@ -157,9 +157,11 @@ func RunContext(ctx context.Context, params RunParams) error {
 	}
 
 	expandEnvironmentVariables(api, &params)
-	if err := checkCredAccess(ctx, params.Job, params.Creds); err != nil {
+	creds, err := checkCredAccess(ctx, params.Job, params.Creds)
+	if err != nil {
 		return err
 	}
+	params.Creds = creds
 
 	if err := setImageNames(&params); err != nil {
 		return err
@@ -244,11 +246,12 @@ var (
 	ErrWriteAccess     = fmt.Errorf("for security, credentials used in update are not allowed to have write access to GitHub API")
 )
 
-// checkCredAccess returns an error if any of the tokens in the job definition have write access.
+// checkCredAccess omits unauthorized tokens and returns an error for tokens with write access.
 // Some package managers can execute arbitrary code during an update. The credentials are not accessible to the updater,
 // but the proxy injects them in requests, and the updater could execute arbitrary requests. So to be safe, disallow
 // write access on these tokens.
-func checkCredAccess(ctx context.Context, job *model.Job, creds []model.Credential) error {
+func checkCredAccess(ctx context.Context, job *model.Job, creds []model.Credential) ([]model.Credential, error) {
+	var allowed []model.Credential
 	for _, cred := range creds {
 		var credential string
 		if password, ok := cred["password"]; ok && password != "" {
@@ -258,6 +261,7 @@ func checkCredAccess(ctx context.Context, job *model.Job, creds []model.Credenti
 			credential, _ = token.(string)
 		}
 		if !strings.HasPrefix(credential, "ghp_") {
+			allowed = append(allowed, cred)
 			continue
 		}
 		apiEndpoint := defaultApiEndpoint
@@ -266,24 +270,29 @@ func checkCredAccess(ctx context.Context, job *model.Job, creds []model.Credenti
 		}
 		r, err := http.NewRequestWithContext(ctx, "GET", apiEndpoint, http.NoBody)
 		if err != nil {
-			return fmt.Errorf("failed creating request: %w", err)
+			return nil, fmt.Errorf("failed creating request: %w", err)
 		}
 		r.Header.Set("Authorization", fmt.Sprintf("token %s", credential))
 		r.Header.Set("User-Agent", "dependabot-cli")
 		resp, err := http.DefaultClient.Do(r)
 		if err != nil {
-			return fmt.Errorf("failed making request: %w", err)
+			return nil, fmt.Errorf("failed making request: %w", err)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized {
+			log.Println("Warning: GitHub API returned 401 Unauthorized during the access check; skipping this credential")
+			continue
+		}
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("failed request to GitHub API to check access: %s", resp.Status)
+			return nil, fmt.Errorf("failed request to GitHub API to check access: %s", resp.Status)
 		}
 		scopes := resp.Header.Get("X-OAuth-Scopes")
 		if strings.Contains(scopes, "write") || strings.Contains(scopes, "delete") {
-			return ErrWriteAccess
+			return nil, ErrWriteAccess
 		}
+		allowed = append(allowed, cred)
 	}
-	return nil
+	return allowed, nil
 }
 
 var packageManagerLookup = map[string]string{
