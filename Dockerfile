@@ -11,4 +11,5 @@ FROM scratch
 LABEL org.opencontainers.image.source="https://github.com/dependabot/cli"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /dependabot-action /dependabot-action
+COPY --from=build /dependabot-action /dependabot-action-cleanup
 ENTRYPOINT ["/dependabot-action"]

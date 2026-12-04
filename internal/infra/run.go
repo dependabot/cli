@@ -67,6 +67,8 @@ type RunParams struct {
 	Output string
 	// ProxyCertPath is the path to a cert for the proxy to trust
 	ProxyCertPath string
+	// ProxyOptions configures hosted action behavior without changing CLI defaults.
+	ProxyOptions *ProxyOptions
 	// attempt to pull images if they aren't local?
 	PullImages bool
 	// SkipImageVerification permits unsigned development updater, proxy, and collector images.
@@ -84,6 +86,9 @@ type RunParams struct {
 	ExtraHosts []string
 	// UpdaterImage is the image to use for the updater
 	UpdaterImage string
+	// UpdaterOptions supplies hosted defaults; nil preserves standalone CLI behavior.
+	UpdaterOptions *UpdaterOptions
+	ImageOptions   *ImageOptions
 	// ProxyImage is the image to use for the proxy
 	ProxyImage string
 	// CollectorImage is the image to use for the OpenTelemetry collector
@@ -414,45 +419,10 @@ func runContainers(ctx context.Context, params RunParams) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create Docker client: %w", err)
 	}
+	defer cli.Close()
 
-	requestedProxyImage, requestedUpdaterImage := params.ProxyImage, params.UpdaterImage
-	requestedCollectorImage := params.CollectorImage
-	pullProtectedImage := func(ctx context.Context, cli *client.Client, imageName, _ string) error {
-		return pullImage(ctx, cli, imageName)
-	}
-	if params.SkipImageVerification {
-		log.Println("WARNING: updater, proxy, and OpenTelemetry collector image verification is disabled. Only run trusted development images.")
-	} else {
-		if err := verifyImages(ctx, cli, &params, newImageVerifier); err != nil {
-			return err
-		}
-		pullProtectedImage = pullVerifiedImage
-	}
-
-	if params.PullImages {
-		err = pullProtectedImage(ctx, cli, params.ProxyImage, requestedProxyImage)
-		if err != nil {
-			return err
-		}
-
-		if params.CollectorConfigPath != "" {
-			err = pullProtectedImage(ctx, cli, params.CollectorImage, requestedCollectorImage)
-			if err != nil {
-				return fmt.Errorf("failed to pull OpenTelemetry collector image: %w", err)
-			}
-		}
-
-		err = pullProtectedImage(ctx, cli, params.UpdaterImage, requestedUpdaterImage)
-		if err != nil {
-			return err
-		}
-
-		if params.Job.UseCaseInsensitiveFileSystem() {
-			err = pullImage(ctx, cli, params.StorageImage)
-			if err != nil {
-				return err
-			}
-		}
+	if err := prepareRunImages(ctx, cli, &params); err != nil {
+		return &ImageError{Err: err}
 	}
 
 	networks, err := NewNetworks(ctx, cli)
@@ -520,16 +490,20 @@ func runContainers(ctx context.Context, params RunParams) (err error) {
 	}
 
 	if params.Debug {
-		if err := updater.RunShell(ctx, prox.url, params.ApiUrl, params.Job, params.UpdaterEnvironmentVariables); err != nil {
+		if err := updater.RunShell(ctx, prox.url, params.ApiUrl, params.Job, updaterAdditionalEnv(&params)); err != nil {
 			return err
 		}
 	} else {
 		// Run dependabot commands as a dependabot user
-		env := userEnv(prox.url, params.ApiUrl, params.Job, params.UpdaterEnvironmentVariables)
+		env := updaterEnv(&params, prox.url)
 		if params.Flamegraph {
 			env = append(env, "FLAMEGRAPH=1")
 		}
-		if err := updater.RunCmd(ctx, updaterCommand(params.Job.Command), dependabot, env...); err != nil {
+		command := updaterCommand(params.Job.Command)
+		if params.UpdaterOptions != nil {
+			command = "mkdir -p /home/dependabot/dependabot-updater/output && " + command
+		}
+		if err := updater.RunCmd(ctx, command, dependabot, env...); err != nil {
 			return err
 		}
 		if params.Flamegraph {
@@ -538,6 +512,9 @@ func runContainers(ctx context.Context, params RunParams) (err error) {
 		// If the exit code is non-zero, error when using the `update` subcommand, but not the `test` subcommand.
 		if params.Expected == nil && *updater.ExitCode != 0 {
 			return fmt.Errorf("updater exited with code %d", *updater.ExitCode)
+		}
+		if options := params.UpdaterOptions; options != nil && *updater.ExitCode == 0 {
+			appendUpdaterSummary(ctx, cli, updater.containerID, options.SummaryPath)
 		}
 	}
 

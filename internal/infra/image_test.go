@@ -341,10 +341,19 @@ func TestVerifyImagesCollectorVersion(t *testing.T) {
 }
 
 func TestVerifyImagesUsesCachedDigestWithoutPull(t *testing.T) {
+	t.Run("standalone no pull", func(t *testing.T) { testVerifyCachedImages(t, false) })
+	t.Run("hosted cache first", func(t *testing.T) { testVerifyCachedImages(t, true) })
+}
+
+func testVerifyCachedImages(t *testing.T, hosted bool) {
 	bundles := officialImageBundles(t)
 	bundles["collector"] = [][]byte{attestationFixture(t, "collector.json")}
 	reg := newAttestationTestRegistry(t, bundles, false)
 	params := verifiedImageTestParams(reg, false)
+	if hosted {
+		params.PullImages = true
+		params.ImageOptions = &ImageOptions{}
+	}
 	params.CollectorConfigPath = filepath.Join(t.TempDir(), "collector.yaml")
 	params.CollectorImage = reg.references["collector"].Context().Tag("latest").Name()
 	cached := make(map[string]image.InspectResponse)

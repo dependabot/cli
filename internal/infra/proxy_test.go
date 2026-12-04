@@ -1,10 +1,138 @@
 package infra
 
 import (
+	"archive/tar"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/dependabot/cli/internal/model"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/client"
 )
+
+func TestNewProxyOptions(t *testing.T) {
+	for _, stage := range []string{"legacy", "action", "certificate failure"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("JOB_TOKEN", "job-secret")
+			t.Setenv("HTTP_PROXY", "http://legacy.example")
+			t.Setenv("PROXY_CACHE", "false")
+			var env []string
+			var config map[string]any
+			var certificate string
+			var removed bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1.44/containers/create":
+					var cfg container.Config
+					if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+						t.Error(err)
+					}
+					env = cfg.Env
+					writeJSON(t, w, map[string]string{"Id": "proxy"})
+				case r.Method == http.MethodPut && r.URL.Path == "/v1.44/containers/proxy/archive":
+					archive := tar.NewReader(r.Body)
+					header, err := archive.Next()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if strings.TrimPrefix(header.Name, "/") == strings.TrimPrefix(ConfigFilePath, "/") {
+						if err := json.NewDecoder(archive).Decode(&config); err != nil {
+							t.Error(err)
+						}
+					} else if strings.TrimPrefix(header.Name, "/") == strings.TrimPrefix(proxyCertPath, "/") {
+						data, err := io.ReadAll(archive)
+						if err != nil {
+							t.Error(err)
+						}
+						certificate = string(data)
+						if stage == "certificate failure" {
+							w.WriteHeader(http.StatusInternalServerError)
+							writeJSON(t, w, map[string]string{"message": "certificate copy denied"})
+							return
+						}
+					} else {
+						t.Errorf("unexpected archive: %s", header.Name)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPost && r.URL.Path == "/v1.44/containers/proxy/start",
+					r.Method == http.MethodPost && r.URL.Path == "/v1.44/containers/proxy/stop":
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1.44/containers/proxy/json":
+					writeJSON(t, w, map[string]any{
+						"Id": "proxy", "State": map[string]any{"Running": true, "ExitCode": 0},
+					})
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1.44/containers/proxy":
+					removed = true
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+			cli, err := client.NewClientWithOpts(client.WithHost(server.URL), client.WithVersion(testDockerAPIVersion))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			params := RunParams{ApiUrl: "https://updater.example", Creds: []model.Credential{{"type": "npm_registry", "token": "registry-secret"}}}
+			if stage != "legacy" {
+				params.ProxyOptions = &ProxyOptions{
+					APIURL: "https://bootstrap.example", Experiments: model.Experiment{"feature": true},
+					CACert: []byte("custom CA"), HTTPProxy: "http://action.example",
+					HTTPSProxy: "http://secure.example", NoProxy: "internal.example",
+				}
+			}
+			proxy, err := NewProxy(t.Context(), cli, &params, nil)
+			if stage == "certificate failure" {
+				if err == nil || !removed || proxy != nil {
+					t.Fatalf("failed proxy not cleaned up: proxy=%v, err=%v, removed=%v", proxy, err, removed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := proxy.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "legacy" {
+				if value, _ := envValue(env, "PROXY_CACHE"); value != "false" {
+					t.Errorf("legacy cache override changed: %q", value)
+				}
+				if _, ok := config["experiments"]; ok || certificate != "" {
+					t.Fatalf("action settings leaked into legacy proxy: config=%v, cert=%q", config, certificate)
+				}
+				if value, _ := envValue(env, "DEPENDABOT_API_URL"); value != params.ApiUrl {
+					t.Errorf("legacy API URL changed: %q", value)
+				}
+				if value, _ := envValue(env, "HTTP_PROXY"); value != "http://legacy.example" {
+					t.Errorf("legacy proxy environment changed: %q", value)
+				}
+			} else {
+				if !reflect.DeepEqual(config["experiments"], map[string]any{"feature": true}) || certificate != "custom CA" {
+					t.Fatalf("missing action proxy settings: config=%v, cert=%q", config, certificate)
+				}
+				for key, want := range map[string]string{
+					"PROXY_CACHE":        "true",
+					"DEPENDABOT_API_URL": "https://bootstrap.example", "HTTP_PROXY": "http://action.example",
+					"HTTPS_PROXY": "http://secure.example", "NO_PROXY": "internal.example",
+				} {
+					if got, _ := envValue(env, key); got != want {
+						t.Errorf("%s = %q; want %q", key, got, want)
+					}
+				}
+			}
+		})
+	}
+}
 
 func envValue(env []string, key string) (string, bool) {
 	prefix := key + "="

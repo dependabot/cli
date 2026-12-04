@@ -4,11 +4,24 @@ set -eu
 [ -z "$DEPENDABOT_JOB_TOKEN" ]
 [ -z "${GITHUB_DEPENDABOT_JOB_TOKEN:-}" ]
 [ -z "${GITHUB_DEPENDABOT_CRED_TOKEN:-}" ]
-! grep -Eq 'target|registry-secret|dependency-secret' "$DEPENDABOT_JOB_PATH"
+[ -z "${GITHUB_REGISTRIES_PROXY:-}" ]
+[ "$DEPENDABOT_API_URL" = "$EXPECTED_UPDATER_API_URL" ]
+[ "$DEPENDABOT_OPEN_TIMEOUT_IN_SECONDS" = "15" ]
+[ "$ENABLE_CONNECTIVITY_CHECK" = "1" ]
+[ "$NODE_OPTIONS" = "--max-old-space-size=4096" ]
+[ -n "$DEPENDABOT_UPDATER_SHA" ]
+[ "$OPENSSL_FORCE_FIPS_MODE" = "0" ]
+[ "$DEPENDABOT_OUTPUT_PATH" = "/home/dependabot/dependabot-updater/output/output.json" ]
+[ "$UPDATER_ONE_CONTAINER" = "1" ]
+[ -z "${UPDATER_DETERMINISTIC:-}" ]
+! grep -Eq 'target|registry-secret|dependency-secret|env[$]TOKEN|env-custom-secret|env-duplicate-secret|env-proxy-secret|proxy-only.example|jit_access|accessible-repos' "$DEPENDABOT_JOB_PATH"
+grep -Fq '"registry":"registry.example/npm/"' "$DEPENDABOT_JOB_PATH"
+[ "$(grep -o '"registry":"registry.example/npm/"' "$DEPENDABOT_JOB_PATH" | wc -l)" -eq 1 ]
 grep -Fq '"commit":"0123456789012345678901234567890123456789"' "$DEPENDABOT_JOB_PATH"
 printf 'job=%s\n' "$DEPENDABOT_JOB_ID" > "$CACHE_PATH/result"
 for attempt in $(seq 1 20); do
   if response=$(http_proxy= HTTP_PROXY= wget -qO- "$HTTP_PROXY"); then
+    printf 'updater job summary\n' > /home/dependabot/dependabot-updater/output/summary.md
     printf '%s\n' "$response"
     [ "$FAIL" = false ]
     exit
