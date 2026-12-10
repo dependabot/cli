@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -52,6 +53,8 @@ func TestDockerAction(t *testing.T) {
 		}
 	})
 	docker("build", "-q", "-t", actionImage, root)
+	docker("run", "--rm", "--entrypoint", "/dependabot-action-cleanup", "--env", "DEPENDABOT_DISABLE_CLEANUP=1", actionImage)
+	docker("run", "--rm", "--env", "GITHUB_ACTOR=someone", "--env", "GITHUB_EVENT_NAME=dynamic", actionImage)
 	fixtures := filepath.Join(root, "cmd/dependabot-action/testdata")
 	docker("build", "-q", "--target", "updater", "-t", updaterImage, fixtures)
 	docker("build", "-q", "--target", "proxy", "-t", proxyImage, fixtures)
@@ -98,6 +101,11 @@ func TestDockerAction(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	port := server.Listener.Addr().(*net.TCPAddr).Port
+	registryCredentials := base64.StdEncoding.EncodeToString([]byte(`[
+		{"type":"npm_registry","url":"https://registry.example/npm/","token":"env$TOKEN","custom-secret":"env-custom-secret"},
+		{"type":"npm_registry","url":"https://registry.example/npm/","token":"env-duplicate-secret"},
+		{"type":"docker_registry","registry":"proxy-only.example","password":"env-proxy-secret","proxy-only":true}
+	]`))
 
 	for _, tc := range []struct {
 		event   bool
@@ -123,6 +131,12 @@ func TestDockerAction(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "ca.pem"), certificatePEM, 0644); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(filepath.Join(dir, "event.json"), []byte(`{"inputs":{}}`), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "summary.md"), []byte("before\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
 			mu.Lock()
 			requests = nil
 			mu.Unlock()
@@ -138,25 +152,34 @@ func TestDockerAction(t *testing.T) {
 				"--volume", "/var/run/docker.sock:/var/run/docker.sock",
 				"--volume", dir + ":/github/workspace",
 				"--env", "SSL_CERT_FILE=/github/workspace/ca.pem",
+				"--env", "CUSTOM_CA_PATH=/github/workspace/ca.pem",
 				"--env", "GITHUB_DEPENDABOT_JOB_TOKEN=job-secret",
 				"--env", "GITHUB_DEPENDABOT_CRED_TOKEN=cred-secret",
+				"--env", "GITHUB_REGISTRIES_PROXY=" + registryCredentials,
 				"--env", "INPUT_PROXY-IMAGE=" + proxyImage,
 				"--env", "INPUT_PULL-IMAGES=false",
 				"--env", "INPUT_SKIP-IMAGE-VERIFICATION=true",
 				"--env", "INPUT_TIMEOUT=1m",
 				"--env", "INPUT_VOLUMES=/github/workspace/cache:/cache",
-				"--env", fmt.Sprintf("INPUT_UPDATER-ENV=CACHE_PATH=/cache\nFAIL=%v", tc.failure),
+				"--env", fmt.Sprintf("INPUT_UPDATER-ENV=CACHE_PATH=/cache\nFAIL=%v\nEXPECTED_UPDATER_API_URL=https://updater.example/api", tc.failure),
 				"--env", "TOKEN=must-not-be-expanded",
+				"--env", "GITHUB_ACTOR=dependabot[bot]",
+				"--env", "GITHUB_SERVER_URL=https://github.com",
+				"--env", "GITHUB_REPOSITORY=org/repo",
+				"--env", "GITHUB_EVENT_NAME=dynamic",
+				"--env", "GITHUB_EVENT_PATH=/github/workspace/event.json",
+				"--env", "OPENSSL_FORCE_FIPS_MODE=0",
+				"--env", "GITHUB_STEP_SUMMARY=/github/workspace/summary.md",
 			}
 			if tc.event {
-				payload := fmt.Sprintf(`{"inputs":{"dependabotApiUrl":"https://host.docker.internal:%d/api","jobId":"42","updaterImage":%q}}`, port, updaterImage)
+				payload := fmt.Sprintf(`{"inputs":{"dependabotApiUrl":"https://host.docker.internal:%d/api","dependabotApiDockerUrl":"https://updater.example/api","jobId":"42","updaterImage":%q}}`, port, updaterImage)
 				if err := os.WriteFile(filepath.Join(dir, "event.json"), []byte(payload), 0644); err != nil {
 					t.Fatal(err)
 				}
-				args = append(args, "--env", "GITHUB_EVENT_NAME=dynamic", "--env", "GITHUB_EVENT_PATH=/github/workspace/event.json")
 			} else {
 				args = append(args,
 					"--env", fmt.Sprintf("INPUT_API-URL=https://host.docker.internal:%d/api", port),
+					"--env", "INPUT_API-DOCKER-URL=https://updater.example/api",
 					"--env", "INPUT_JOB-ID=42",
 					"--env", "INPUT_UPDATER-IMAGE="+updaterImage,
 				)
@@ -170,10 +193,21 @@ func TestDockerAction(t *testing.T) {
 			if readErr != nil || string(data) != "job=42\n" {
 				t.Fatalf("cache bind mount not shared: %q, %v\n%s", data, readErr, out)
 			}
+			summary, summaryErr := os.ReadFile(filepath.Join(dir, "summary.md"))
+			wantSummary := "before\n"
+			if !tc.failure {
+				wantSummary += "updater job summary\n"
+			}
+			if summaryErr != nil || string(summary) != wantSummary {
+				t.Fatalf("job summary=%q, error=%v\n%s", summary, summaryErr, out)
+			}
 			if !bytes.Contains(out, []byte("proxy-credentials-ok")) {
 				t.Fatalf("proxy did not receive literal credentials\n%s", out)
 			}
-			for _, secret := range []string{"job-secret", "cred-secret", "target$TOKEN", "dependency-secret", "registry-secret"} {
+			for _, secret := range []string{
+				"job-secret", "cred-secret", "target$TOKEN", "dependency-secret", "registry-secret",
+				"env$TOKEN", "env-custom-secret", "env-duplicate-secret", "env-proxy-secret",
+			} {
 				if !bytes.Contains(out, []byte("::add-mask::"+secret)) {
 					t.Errorf("missing mask for %q", secret)
 				}

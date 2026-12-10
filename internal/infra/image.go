@@ -41,7 +41,15 @@ func verifyImages(ctx context.Context, cli *client.Client, params *RunParams, ne
 		images = append(images, protectedImage{role: role, target: &params.CollectorImage})
 	}
 	for i := range images {
-		selected, err := selectImage(ctx, cli, *images[i].target, params.PullImages)
+		pull := params.PullImages
+		if params.ImageOptions != nil && pull {
+			if _, err := cli.ImageInspect(ctx, *images[i].target); err == nil {
+				pull = false
+			} else if !errdefs.IsNotFound(err) {
+				return fmt.Errorf("failed to inspect hosted image: %w", err)
+			}
+		}
+		selected, err := selectImage(ctx, cli, *images[i].target, pull)
 		if err != nil {
 			return fmt.Errorf("%s image %s: failed to select image for verification: %w", images[i].role.name, *images[i].target, err)
 		}
@@ -58,8 +66,8 @@ func verifyImages(ctx context.Context, cli *client.Client, params *RunParams, ne
 		}
 		images[i].verified = verified
 	}
-	if !params.PullImages {
-		for _, selected := range images {
+	for _, selected := range images {
+		if selected.selection.localID != "" {
 			inspect, err := inspectImageDigest(ctx, cli, selected.verified.reference)
 			if err != nil {
 				return fmt.Errorf("%s image %s: failed to inspect verified cached image: %w", selected.role.name, selected.verified.reference, err)

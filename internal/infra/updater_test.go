@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -148,6 +149,7 @@ func TestNewUpdaterContainerCreateSecurity(t *testing.T) {
 		securityOptions []string
 		infoPath        string
 		createPath      string
+		hosted          bool
 	}{
 		{
 			name:            "modern seccomp",
@@ -155,6 +157,14 @@ func TestNewUpdaterContainerCreateSecurity(t *testing.T) {
 			securityOptions: []string{"name=seccomp,profile=builtin"},
 			infoPath:        "/v1.44/info",
 			createPath:      "/v1.44/containers/create",
+		},
+		{
+			name:            "hosted defaults",
+			apiVersion:      "1.44",
+			securityOptions: []string{"name=seccomp,profile=builtin"},
+			infoPath:        "/v1.44/info",
+			createPath:      "/v1.44/containers/create",
+			hosted:          true,
 		},
 		{
 			name:            "legacy API 1.24 seccomp",
@@ -213,6 +223,11 @@ func TestNewUpdaterContainerCreateSecurity(t *testing.T) {
 				UpdaterImage: "updater-image",
 				Volumes:      []string{"fixture:/workspace:ro"},
 			}
+			if test.hosted {
+				params.UpdaterOptions = &UpdaterOptions{Memory: 8 << 30,
+					Environment: []string{"OPENSSL_FORCE_FIPS_MODE=0", "NODE_OPTIONS=default", "ENABLE_CONNECTIVITY_CHECK=1"}}
+				params.UpdaterEnvironmentVariables = []string{"NODE_OPTIONS=override"}
+			}
 			proxy := &Proxy{ca: CertificateAuthority{Cert: "test certificate"}}
 
 			if _, err := NewUpdater(context.Background(), cli, networks, params, proxy, nil); err != nil {
@@ -243,6 +258,24 @@ func TestNewUpdaterContainerCreateSecurity(t *testing.T) {
 			}
 
 			hostCfg := createRequest.HostConfig
+			if test.hosted {
+				if hostCfg.Memory != 8<<30 {
+					t.Errorf("hosted memory limit = %d", hostCfg.Memory)
+				}
+				for _, entry := range []string{"OPENSSL_FORCE_FIPS_MODE=0", "NODE_OPTIONS=override", "ENABLE_CONNECTIVITY_CHECK=1"} {
+					if !slices.Contains(createRequest.Config.Env, entry) {
+						t.Errorf("container creation missing %s", entry)
+					}
+				}
+				if slices.Contains(createRequest.Config.Env, "NODE_OPTIONS=default") {
+					t.Error("explicit environment did not override defaults")
+				}
+				if _, exists := envValue(createRequest.Config.Env, "UPDATER_DETERMINISTIC"); exists {
+					t.Error("CLI deterministic mode leaked into hosted updater")
+				}
+			} else if hostCfg.Memory != 0 || len(createRequest.Config.Env) != 0 {
+				t.Error("standalone updater defaults changed")
+			}
 			if !reflect.DeepEqual(hostCfg.CapDrop, strslice.StrSlice{"ALL"}) {
 				t.Errorf("CapDrop = %v, want [ALL]", hostCfg.CapDrop)
 			}

@@ -9,7 +9,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
+	"github.com/dependabot/cli/internal/model"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
@@ -23,6 +25,15 @@ const proxyCertPath = "/usr/local/share/ca-certificates/custom-ca-cert.crt"
 
 // ProxyImageName is the default Docker image used by the proxy
 const ProxyImageName = "ghcr.io/dependabot/proxy:latest"
+
+type ProxyOptions struct {
+	APIURL      string
+	Experiments model.Experiment
+	CACert      []byte
+	HTTPProxy   string
+	HTTPSProxy  string
+	NoProxy     string
+}
 
 type Proxy struct {
 	cli         *client.Client
@@ -42,6 +53,29 @@ func NewProxy(ctx context.Context, cli *client.Client, params *RunParams, nets *
 	proxyConfig := &Config{
 		Credentials: params.Creds,
 		CA:          ca,
+	}
+	apiURL := params.ApiUrl
+	if options := params.ProxyOptions; options != nil {
+		proxyConfig.Experiments = options.Experiments
+		if options.APIURL != "" {
+			apiURL = options.APIURL
+		}
+	}
+	env := proxyEnv(apiURL)
+	if options := params.ProxyOptions; options != nil {
+		for i, entry := range env {
+			name, _, _ := strings.Cut(entry, "=")
+			switch name {
+			case "HTTP_PROXY":
+				env[i] = name + "=" + options.HTTPProxy
+			case "HTTPS_PROXY":
+				env[i] = name + "=" + options.HTTPSProxy
+			case "NO_PROXY":
+				env[i] = name + "=" + options.NoProxy
+			case "PROXY_CACHE":
+				env[i] = "PROXY_CACHE=true"
+			}
+		}
 	}
 
 	hostCfg := &container.HostConfig{
@@ -79,7 +113,7 @@ func NewProxy(ctx context.Context, cli *client.Client, params *RunParams, nets *
 	}
 	config := &container.Config{
 		Image: params.ProxyImage,
-		Env:   proxyEnv(params.ApiUrl),
+		Env:   env,
 		Entrypoint: []string{
 			"sh", "-c", "update-ca-certificates && /dependabot-proxy",
 		},
@@ -99,6 +133,16 @@ func NewProxy(ctx context.Context, cli *client.Client, params *RunParams, nets *
 	if err = putProxyConfig(ctx, cli, proxyConfig, proxyContainer.ID); err != nil {
 		_ = proxy.Close()
 		return nil, fmt.Errorf("failed to connect to network: %w", err)
+	}
+	if options := params.ProxyOptions; options != nil && len(options.CACert) != 0 {
+		cert, certErr := tarball(proxyCertPath, string(options.CACert))
+		if certErr == nil {
+			certErr = cli.CopyToContainer(ctx, proxyContainer.ID, "/", cert, container.CopyToContainerOptions{})
+		}
+		if certErr != nil {
+			_ = proxy.Close()
+			return nil, fmt.Errorf("failed to copy custom proxy CA certificate: %w", certErr)
+		}
 	}
 
 	// nil check since tests don't always need networks
