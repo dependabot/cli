@@ -95,18 +95,26 @@ func Test_processInput(t *testing.T) {
 		var input model.Input
 		input.Credentials = []model.Credential{
 			{
-				"type":          "git_source",
-				"host":          "example.com",
-				"registry":      "registry.example.com",
-				"url":           "https://example.com",
-				"python-index":  "https://example.com",
-				"replaces-base": "true",
+				"type":                   "git_source",
+				"host":                   "example.com",
+				"registry":               "registry.example.com",
+				"url":                    "https://example.com",
+				"index-url":              "https://example.com/simple",
+				"env-key":                "ENV_KEY",
+				"organization":           "example-org",
+				"replaces-base":          true,
+				"scope":                  "@example",
+				"public-key-fingerprint": "fp",
+				"public-key":             "pk",
+				"repo":                   "example/repo",
 
 				// These values will not propagate to the metadata
-				"password": "password",
-				"token":    "token",
-				"key":      "key",
-				"auth-key": "auth-key",
+				"username":         "username",
+				"password":         "password",
+				"token":            "token",
+				"key":              "key",
+				"auth-key":         "auth-key",
+				"accessible-repos": []string{"example/repo"},
 			},
 		}
 
@@ -116,14 +124,129 @@ func Test_processInput(t *testing.T) {
 			t.Fatal("expected credentials metadata to be added")
 		}
 		if !reflect.DeepEqual(input.Job.CredentialsMetadata, []model.Credential{{
-			"type":          "git_source",
-			"host":          "example.com",
-			"registry":      "registry.example.com",
-			"url":           "https://example.com",
-			"python-index":  "https://example.com",
-			"replaces-base": "true",
+			"type":                   "git_source",
+			"host":                   "example.com",
+			"registry":               "registry.example.com",
+			"url":                    "https://example.com",
+			"index-url":              "https://example.com/simple",
+			"env-key":                "ENV_KEY",
+			"organization":           "example-org",
+			"replaces-base":          true,
+			"scope":                  "@example",
+			"public-key-fingerprint": "fp",
+			"public-key":             "pk",
+			"repo":                   "example/repo",
 		}}) {
-			t.Error("expected credentials metadata to be added")
+			t.Errorf("unexpected credentials metadata: %#v", input.Job.CredentialsMetadata)
+		}
+	})
+
+	t.Run("skips jit_access and proxy-only credentials and deduplicates metadata", func(t *testing.T) {
+		var input model.Input
+		input.Credentials = []model.Credential{
+			{
+				"type":             "git_source",
+				"host":             "github.com",
+				"password":         "token-1",
+				"accessible-repos": []string{"org/repo-a"},
+			},
+			{
+				"type":             "git_source",
+				"host":             "github.com",
+				"password":         "token-2",
+				"accessible-repos": []string{"org/repo-b", "org/repo-c"},
+			},
+			{
+				"type":            "jit_access",
+				"credential-type": "git_source",
+				"host":            "github.com",
+				"endpoint":        "/update_jobs/1/create_jit_access",
+			},
+			{
+				"type":       "maven_repository",
+				"host":       "maven.pkg.github.com",
+				"username":   "user",
+				"password":   "pass",
+				"proxy-only": true,
+			},
+		}
+
+		processInput(&input, nil)
+
+		if len(input.Credentials) != 4 {
+			t.Fatalf("expected proxy credentials to remain intact, got %d", len(input.Credentials))
+		}
+		expected := []model.Credential{{
+			"type": "git_source",
+			"host": "github.com",
+		}}
+		if !reflect.DeepEqual(input.Job.CredentialsMetadata, expected) {
+			t.Errorf("expected %#v, got %#v", expected, input.Job.CredentialsMetadata)
+		}
+	})
+
+	t.Run("derives registry and index-url from url when missing", func(t *testing.T) {
+		t.Setenv("LOCAL_GITHUB_ACCESS_TOKEN", "")
+		var input model.Input
+		input.Credentials = []model.Credential{
+			{
+				"type":  "npm_registry",
+				"url":   "https://NPM.Example.com/org",
+				"token": "secret",
+			},
+			{
+				"type":  "npm_registry",
+				"url":   "https://npm.pkg.github.com",
+				"token": "secret",
+			},
+			{
+				"type":     "docker_registry",
+				"url":      "https://ghcr.io/org",
+				"password": "secret",
+			},
+			{
+				"type":     "composer_repository",
+				"url":      "https://repo.packagist.org/org",
+				"password": "secret",
+			},
+			{
+				"type":     "python_index",
+				"url":      "https://pypi.example.com/simple",
+				"password": "secret",
+			},
+		}
+
+		processInput(&input, nil)
+
+		expected := []model.Credential{
+			{
+				"type":     "npm_registry",
+				"url":      "https://NPM.Example.com/org",
+				"registry": "npm.example.com/org",
+			},
+			{
+				"type":     "npm_registry",
+				"url":      "https://npm.pkg.github.com",
+				"registry": "npm.pkg.github.com/",
+			},
+			{
+				"type":     "docker_registry",
+				"url":      "https://ghcr.io/org",
+				"registry": "ghcr.io",
+			},
+			{
+				"type":     "composer_repository",
+				"url":      "https://repo.packagist.org/org",
+				"registry": "repo.packagist.org",
+			},
+			{
+				"type":      "python_index",
+				"url":       "https://pypi.example.com/simple",
+				"index-url": "https://pypi.example.com/simple",
+			},
+		}
+		if !reflect.DeepEqual(input.Job.CredentialsMetadata, expected) {
+			t.Errorf("expected %#v, got %#v", expected, input.Job.CredentialsMetadata)
 		}
 	})
 
