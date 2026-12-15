@@ -441,6 +441,37 @@ func TestInitializeLocalRepositoryPropagatesCommandFailure(t *testing.T) {
 }
 
 func Test_checkCredAccess(t *testing.T) {
+	t.Run("skips an unauthorized credential and keeps checking the rest", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("Authorization") {
+			case "token ghp_rejected":
+				w.WriteHeader(http.StatusUnauthorized)
+			case "token ghp_reader":
+				w.Header().Set("X-OAuth-Scopes", "read:packages")
+			default:
+				t.Error("unexpected credential check")
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+		job := &model.Job{Source: model.Source{APIEndpoint: &server.URL}}
+		credentials := []model.Credential{{"password": "ghp_rejected"}, {"token": "ghp_reader"}, {"token": "other"}}
+		var warnings bytes.Buffer
+		oldWriter := log.Writer()
+		log.SetOutput(&warnings)
+		t.Cleanup(func() { log.SetOutput(oldWriter) })
+		got, err := checkCredAccess(context.Background(), job, credentials)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, credentials[1:]) {
+			t.Error("expected only the rejected credential to be omitted")
+		}
+		if !strings.Contains(warnings.String(), "401 Unauthorized") || strings.Contains(warnings.String(), "ghp_") {
+			t.Error("expected a warning without token values")
+		}
+	})
+
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal("Failed to create listener: ", err.Error())
@@ -470,7 +501,7 @@ func Test_checkCredAccess(t *testing.T) {
 		credentials := []model.Credential{{
 			"token": "ghp_fake",
 		}}
-		err := checkCredAccess(context.Background(), nil, credentials)
+		_, err := checkCredAccess(context.Background(), nil, credentials)
 		if !errors.Is(err, ErrWriteAccess) {
 			t.Error("unexpected error", err)
 		}
@@ -483,7 +514,7 @@ func Test_checkCredAccess(t *testing.T) {
 			"token": "ghp_fake",
 		}}
 		job := &model.Job{Source: model.Source{APIEndpoint: &addr}}
-		err := checkCredAccess(context.Background(), job, credentials)
+		_, err := checkCredAccess(context.Background(), job, credentials)
 		if !errors.Is(err, ErrWriteAccess) {
 			t.Error("unexpected error", err)
 		}
