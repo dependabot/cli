@@ -361,13 +361,6 @@ func processInput(input *model.Input, flags *UpdateFlags) {
 			"username": "x-access-token",
 			"password": "$LOCAL_GITHUB_ACCESS_TOKEN",
 		})
-		if len(input.Job.CredentialsMetadata) > 0 {
-			// Add the metadata since the next section will be skipped.
-			input.Job.CredentialsMetadata = append(input.Job.CredentialsMetadata, map[string]any{
-				"type": "git_source",
-				"host": host,
-			})
-		}
 	}
 
 	if hasLocalAzureToken && !isGitSourceInCreds && azureRepo != nil {
@@ -390,17 +383,7 @@ func processInput(input *model.Input, flags *UpdateFlags) {
 	}
 
 	// Calculate the credentials-metadata as it cannot be provided by the user anymore.
-	input.Job.CredentialsMetadata = []model.Credential{}
-	for _, credential := range input.Credentials {
-		entry := make(map[string]any)
-		for k, v := range credential {
-			// Updater does not get credentials.
-			if k != "username" && k != "token" && k != "password" && k != "key" && k != "auth-key" {
-				entry[k] = v
-			}
-		}
-		input.Job.CredentialsMetadata = append(input.Job.CredentialsMetadata, entry)
-	}
+	input.Job.CredentialsMetadata = generateCredentialsMetadata(input.Credentials)
 
 	if hasLocalAzureToken && azureRepo != nil {
 		// Add the Azure Artifacts credentials for each host if the package manager is supported.
@@ -427,6 +410,101 @@ func processInput(input *model.Input, flags *UpdateFlags) {
 		} else {
 			log.Printf("Skipping Azure Artifacts credentials for %s package manager.", input.Job.PackageManager)
 		}
+	}
+}
+
+var credentialMetadataKeys = []string{
+	"type",
+	"host",
+	"registry",
+	"url",
+	"index-url",
+	"env-key",
+	"organization",
+	"replaces-base",
+	"scope",
+	"public-key-fingerprint",
+	"public-key",
+	"repo",
+}
+
+func generateCredentialsMetadata(credentials []model.Credential) []model.Credential {
+	unique := make(map[string]struct{}, len(credentials))
+	result := make([]model.Credential, 0, len(credentials))
+
+	for _, credential := range credentials {
+		if credential["type"] == "jit_access" {
+			continue
+		}
+		if proxyOnly, ok := credential["proxy-only"].(bool); ok && proxyOnly {
+			continue
+		}
+
+		entry := make(model.Credential)
+		for _, k := range credentialMetadataKeys {
+			if v, ok := credential[k]; ok && v != nil {
+				entry[k] = v
+			}
+		}
+
+		setRegistryFromURL(entry, credential)
+		setIndexURLFromURL(entry, credential)
+
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		key := string(encoded)
+		if _, exists := unique[key]; exists {
+			continue
+		}
+		unique[key] = struct{}{}
+		result = append(result, entry)
+	}
+
+	return result
+}
+
+func setRegistryFromURL(entry, credential model.Credential) {
+	credType, _ := credential["type"].(string)
+	switch credType {
+	case "npm_registry", "composer_repository", "docker_registry":
+	default:
+		return
+	}
+
+	if reg, _ := credential["registry"].(string); reg != "" {
+		return
+	}
+	rawURL, _ := credential["url"].(string)
+	if rawURL == "" {
+		return
+	}
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Hostname() == "" {
+		return
+	}
+
+	registry := strings.ToLower(parsedURL.Hostname())
+	if credType == "npm_registry" {
+		path := parsedURL.Path
+		if path == "" {
+			path = "/"
+		}
+		registry += path
+	}
+	entry["registry"] = registry
+}
+
+func setIndexURLFromURL(entry, credential model.Credential) {
+	if credType, _ := credential["type"].(string); credType != "python_index" {
+		return
+	}
+	if indexURL, _ := credential["index-url"].(string); indexURL != "" {
+		return
+	}
+	if rawURL, _ := credential["url"].(string); rawURL != "" {
+		entry["index-url"] = rawURL
 	}
 }
 
